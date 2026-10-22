@@ -378,6 +378,43 @@ class LangGraphTaskRunner:
         self._emit_sse({"content": sql, "type": "sql"}, "sql")
         return {"sql": sql}
 
+    # ── 辅助：强制 LIMIT 注入 ────────────────────────────────────────────
+
+    @staticmethod
+    def _inject_limit(sql: str, ds_type: str = None, default_limit: int = 1000):
+        """在最外层 SELECT 注入 LIMIT，不修改子查询内的 LIMIT。
+
+        只作用于最顶层 SELECT 语句（sqlglot parse_one 返回最外层 AST），
+        子查询 / CTE 内部的 LIMIT 不受影响。
+
+        Returns:
+            (modified_sql, was_injected): 修改后的 SQL 和是否发生注入
+        """
+        import sqlglot
+        from sqlglot import exp
+
+        try:
+            parsed = sqlglot.parse_one(sql, read=ds_type) if ds_type else sqlglot.parse_one(sql)
+        except Exception:
+            return sql, False
+
+        if not isinstance(parsed, exp.Select):
+            return sql, False
+
+        outer_limit = parsed.args.get("limit")
+        if outer_limit:
+            try:
+                current = int(outer_limit.expression.name)
+            except (ValueError, AttributeError):
+                current = 0
+            if current > default_limit:
+                outer_limit.set("expression", exp.Literal.number(default_limit))
+                return parsed.sql(), True
+            return sql, False
+        else:
+            parsed = parsed.limit(default_limit)
+            return parsed.sql(), True
+
     # ── 节点 6：执行 SQL ─────────────────────────────────────────────────
 
     def _execute_sql(self, state: SQLBotState) -> dict:
@@ -385,10 +422,17 @@ class LangGraphTaskRunner:
         from apps.chat.models.chat_model import OperationEnum
         from common.error import SQLBotDBError
         from common.utils.data_format import DataFormat
+        from common.utils.utils import SQLBotLogUtil
 
         session = self._get_session()
         svc = self.svc
         sql = state.get("sql", "")
+
+        # ── 强制 LIMIT 注入 ──
+        ds_type = svc.ds.type if svc.ds else None
+        sql, limit_injected = self._inject_limit(sql, ds_type)
+        if limit_injected:
+            SQLBotLogUtil.info(f"[LIMIT_INJECT] SQL after injection: {sql[:200]}")
 
         svc.current_logs[OperationEnum.EXECUTE_SQL] = start_log(
             session=session,

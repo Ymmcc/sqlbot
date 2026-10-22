@@ -886,6 +886,14 @@ def exec_sql(ds: CoreDatasource | AssistantOutDsSchema, sql: str, origin_column=
             # 获取当前数据库方言
             dialect_name = session.bind.dialect.name
 
+            # MySQL 查询超时保护（单位 ms，10 秒）
+            # 仅对 MySQL 方言生效；SET 失败（如权限不足/版本不支持）只 warn 不 raise
+            if dialect_name == 'mysql':
+                try:
+                    session.execute(text("SET SESSION max_execution_time = 10000"))
+                except Exception:
+                    SQLBotLogUtil.warning("Failed to set max_execution_time for MySQL session")
+
             with session.execute(text(sql)) as result:
                 try:
                     columns = result.keys()._keys if origin_column else [item.lower() for item in result.keys()._keys]
